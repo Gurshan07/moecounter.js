@@ -18,6 +18,23 @@ export default {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
+    // ---- STATUS / HEALTH CHECK ----
+if (pathname === "/api/status") {
+  return new Response(
+    JSON.stringify({
+      status: "ok",
+      service: "moecounter",
+      timestamp: Date.now(),
+    }),
+    {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      },
+    }
+  );
+}
+
     // ---------------- API ----------------
     if (pathname.startsWith("/api/v2/moecounter")) {
       try {
