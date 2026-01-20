@@ -2,12 +2,19 @@ import { getAssetFromKV } from "@cloudflare/kv-asset-handler";
 import manifestJSON from "__STATIC_CONTENT_MANIFEST";
 const assetManifest = JSON.parse(manifestJSON);
 
-// Helper: Convert ArrayBuffer to Base64
+/* ---------------- CORS HEADERS ---------------- */
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Max-Age": "86400",
+};
+
+/* -------- Helper: ArrayBuffer → Base64 -------- */
 function arrayBufferToBase64(buffer) {
-  let binary = '';
+  let binary = "";
   const bytes = new Uint8Array(buffer);
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
   }
   return btoa(binary);
@@ -18,105 +25,144 @@ export default {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
-    // ---- STATUS / HEALTH CHECK ----
-if (pathname === "/api/status") {
-  return new Response(
-    JSON.stringify({
-      status: "ok",
-      service: "moecounter",
-      timestamp: Date.now(),
-    }),
-    {
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-      },
+    /* ---------- PREFLIGHT (CORS) ---------- */
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: corsHeaders,
+      });
     }
-  );
-}
 
-    // ---------------- API ----------------
+    /* ---------- STATUS CHECK ---------- */
+    if (pathname === "/api/status") {
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          service: "moecounter",
+          timestamp: Date.now(),
+        }),
+        {
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
+    /* ---------- API: MOECOUNTER ---------- */
     if (pathname.startsWith("/api/v2/moecounter")) {
       try {
         const theme = url.searchParams.get("theme") || "default";
-        const number = url.searchParams.get("number");
+        const numberParam = url.searchParams.get("number");
         const length = parseInt(url.searchParams.get("length") || "6", 10);
         const isIncrement = pathname.endsWith("/increment");
 
-        // NEW: Get the "name" parameter to use as the unique storage key
-        // If "name" is provided, we use it. If not, we fall back to "theme" (global shared counter)
+        // Optional per-counter name (fallback to theme)
         const name = url.searchParams.get("name");
         const storageKey = name || theme;
 
-        // 1. Calculate the counter value
+        // Basic security
+        if (!/^[a-zA-Z0-9_-]+$/.test(theme)) {
+          return new Response("Invalid theme", {
+            status: 400,
+            headers: corsHeaders,
+          });
+        }
+
+        /* ----- Determine counter value ----- */
         let value;
-        if (number !== null) {
-          value = number;
+        if (numberParam !== null) {
+          value = numberParam;
         } else if (isIncrement) {
-          // Use storageKey (the unique name) to get/put data
           const kv = await env.COUNTER_KV.get(storageKey);
           const count = (kv ? parseInt(kv, 10) : 0) + 1;
           await env.COUNTER_KV.put(storageKey, count.toString());
           value = count.toString();
         } else {
-          // Read only
           value = (await env.COUNTER_KV.get(storageKey)) || "0";
         }
 
-        const digits = value.padStart(length, "0").slice(-length).split('');
+        const digits = value
+          .padStart(length, "0")
+          .slice(-length)
+          .split("");
 
-        // 2. Fetch Images & Convert to Base64
-        const imagePromises = digits.map(async (d) => {
-          const filePath = `${theme}/${d}.gif`;
-          const key = assetManifest[filePath]; 
-          
-          if (!key) return null; 
+        /* ----- Load digit GIFs (Base64) ----- */
+        const base64Images = await Promise.all(
+          digits.map(async (d) => {
+            const assetPath = `${theme}/${d}.gif`;
+            const key = assetManifest[assetPath];
+            if (!key) return null;
 
-          const fileBuffer = await env.__STATIC_CONTENT.get(key, { type: "arrayBuffer" });
-          if (!fileBuffer) return null;
-          return `data:image/gif;base64,${arrayBufferToBase64(fileBuffer)}`;
-        });
+            const buffer = await env.__STATIC_CONTENT.get(key, {
+              type: "arrayBuffer",
+            });
+            if (!buffer) return null;
 
-        const base64Images = await Promise.all(imagePromises);
+            return `data:image/gif;base64,${arrayBufferToBase64(buffer)}`;
+          })
+        );
 
-        // 3. Define Dimensions
-        const itemWidth = 45; 
+        /* ----- SVG dimensions ----- */
+        const itemWidth = 45;
         const itemHeight = 100;
         const totalWidth = itemWidth * digits.length;
 
-        // 4. Generate SVG
+        /* ----- Generate SVG ----- */
         let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${itemHeight}">`;
-        
         let x = 0;
-        for (const base64 of base64Images) {
-          if (base64) {
-            svg += `<image x="${x}" y="0" width="${itemWidth}" height="${itemHeight}" href="${base64}" />`;
+
+        for (const img of base64Images) {
+          if (img) {
+            svg += `<image x="${x}" y="0" width="${itemWidth}" height="${itemHeight}" href="${img}" />`;
           }
           x += itemWidth;
         }
+
         svg += `</svg>`;
 
         return new Response(svg, {
           headers: {
+            ...corsHeaders,
             "Content-Type": "image/svg+xml",
-            "Cache-Control": "no-store", 
-            "Access-Control-Allow-Origin": "*"
-          }
+            "Cache-Control": "no-store",
+          },
         });
-
       } catch (e) {
-        return new Response(`API error: ${e.message}`, { status: 500 });
+        return new Response(`API error: ${e.message}`, {
+          status: 500,
+          headers: corsHeaders,
+        });
       }
     }
 
-    // ---------------- STATIC FILES ----------------
+    /* ---------- STATIC FILES ---------- */
     try {
-      return await getAssetFromKV(
+      const res = await getAssetFromKV(
         { request, waitUntil: ctx.waitUntil.bind(ctx) },
-        { ASSET_NAMESPACE: env.__STATIC_CONTENT, ASSET_MANIFEST: assetManifest }
+        {
+          ASSET_NAMESPACE: env.__STATIC_CONTENT,
+          ASSET_MANIFEST: assetManifest,
+        }
       );
+
+      const headers = new Headers(res.headers);
+      Object.entries(corsHeaders).forEach(([k, v]) =>
+        headers.set(k, v)
+      );
+
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
     } catch {
-      return new Response("Not Found", { status: 404 });
+      return new Response("Not Found", {
+        status: 404,
+        headers: corsHeaders,
+      });
     }
-  }
+  },
 };
