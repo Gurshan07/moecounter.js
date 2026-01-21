@@ -33,7 +33,7 @@ export default {
       });
     }
 
-    /* ---------- STATUS CHECK ---------- */
+    /* ---------- STATUS CHECK (ENHANCED) ---------- */
     if (pathname === "/api/status") {
       return new Response(
         JSON.stringify({
@@ -42,10 +42,13 @@ export default {
           timestamp: Date.now(),
         }),
         {
+          status: 200,
           headers: {
             ...corsHeaders,
             "Content-Type": "application/json",
-            "Cache-Control": "no-store",
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
           },
         }
       );
